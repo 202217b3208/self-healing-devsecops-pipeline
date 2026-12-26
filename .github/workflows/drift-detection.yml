@@ -1,0 +1,88 @@
+name: Drift detection
+
+# Weekly check that the real GCP infrastructure still matches the code.
+# To restore: run this workflow manually with "restore" ticked.
+on:
+  schedule:
+    - cron: "0 3 * * 1"   # Mondays 03:00 UTC
+  workflow_dispatch:
+    inputs:
+      restore:
+        description: "Apply the declared configuration if drift is found"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  detect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+      issues: write
+    env:
+      TF_VAR_project_id: ${{ vars.GCP_PROJECT_ID }}
+      GH_TOKEN: ${{ github.token }}
+    outputs:
+      drift: ${{ steps.plan.outputs.drift }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ vars.WIF_PROVIDER }}
+          service_account: ${{ vars.WIF_SERVICE_ACCOUNT }}
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_wrapper: false
+      - run: terraform -chdir=terraform init -input=false -backend-config="bucket=${{ vars.TF_STATE_BUCKET }}"
+
+      - name: Plan (exit code 2 means drift)
+        id: plan
+        run: |
+          set +e
+          terraform -chdir=terraform plan -input=false -lock-timeout=60s -detailed-exitcode -no-color | tee plan.txt
+          code=${PIPESTATUS[0]}
+          set -e
+          if [ "$code" -eq 2 ]; then echo "drift=true" >> "$GITHUB_OUTPUT"
+          elif [ "$code" -eq 0 ]; then echo "drift=false" >> "$GITHUB_OUTPUT"
+          else echo "Terraform plan failed"; exit 1; fi
+
+      - name: Open an issue when drift is found
+        if: steps.plan.outputs.drift == 'true'
+        run: |
+          gh label create drift --color D93F0B --description "Infrastructure drift" --force
+          if [ -z "$(gh issue list --label drift --state open --json number --jq '.[0].number')" ]; then
+            { echo "Terraform detected differences between the code and the real infrastructure."
+              echo
+              echo "Run this workflow manually with **restore** ticked to re-apply the declared configuration."
+              echo
+              echo '```'; head -c 60000 plan.txt; echo '```'; } > issue.md
+            gh issue create --title "Infrastructure drift detected" --label drift --body-file issue.md
+          fi
+
+  restore:
+    needs: detect
+    if: needs.detect.outputs.drift == 'true' && github.event_name == 'workflow_dispatch' && inputs.restore
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: production
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      TF_VAR_project_id: ${{ vars.GCP_PROJECT_ID }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ vars.WIF_PROVIDER }}
+          service_account: ${{ vars.WIF_SERVICE_ACCOUNT }}
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_wrapper: false
+      - run: terraform -chdir=terraform init -input=false -backend-config="bucket=${{ vars.TF_STATE_BUCKET }}"
+      - name: Restore declared configuration
+        run: terraform -chdir=terraform apply -input=false -auto-approve

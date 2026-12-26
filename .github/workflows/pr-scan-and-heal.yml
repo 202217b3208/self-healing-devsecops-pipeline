@@ -1,0 +1,120 @@
+name: PR security scan and self-healing
+
+# Runs on every pull request to main. No cloud credentials are needed: this is
+# static analysis only, so the GCP trust policy rejects pull-request tokens.
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - "terraform/**"
+      - "scripts/**"
+      - "requirements.txt"
+      - ".github/workflows/pr-scan-and-heal.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pr-scan-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  scan-and-heal:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write        # push the autofix branch
+      pull-requests: write   # open the autofix PR
+    env:
+      # Untrusted values are passed through env, never interpolated into scripts.
+      HEAD_REF: ${{ github.head_ref }}
+      PR_NUMBER: ${{ github.event.pull_request.number }}
+      IS_SAME_REPO: ${{ github.event.pull_request.head.repo.full_name == github.repository }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Check out the pull request head
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install Checkov
+        run: pip install -r requirements.txt
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_wrapper: false
+
+      - name: Terraform format and validate
+        run: |
+          terraform -chdir=terraform fmt -check -recursive
+          terraform -chdir=terraform init -backend=false -input=false
+          terraform -chdir=terraform validate
+
+      - name: Unit-test the remediation script
+        run: python -m unittest discover -s tests
+
+      - name: Checkov scan
+        id: scan
+        run: |
+          mkdir -p reports
+          set +e
+          checkov -d terraform --framework terraform --compact --quiet
+          checkov -d terraform --framework terraform -o json --output-file-path reports
+          code=$?
+          set -e
+          REPORT=$(ls reports/*.json | head -n 1)
+          echo "report=$REPORT" >> "$GITHUB_OUTPUT"
+          if [ "$code" -eq 0 ]; then echo "failed=false" >> "$GITHUB_OUTPUT"; else echo "failed=true" >> "$GITHUB_OUTPUT"; fi
+
+      - name: Self-heal (patch the Terraform files)
+        id: heal
+        if: steps.scan.outputs.failed == 'true' && env.IS_SAME_REPO == 'true' && !startsWith(github.head_ref, 'autofix/')
+        run: |
+          python scripts/remediate.py \
+            --report "${{ steps.scan.outputs.report }}" \
+            --root . --scan-dir terraform \
+            --summary-md reports/summary.md \
+            --github-output "$GITHUB_OUTPUT"
+
+      - name: Re-scan to verify the fix
+        id: verify
+        if: steps.heal.outputs.fixed != '' && steps.heal.outputs.fixed != '0'
+        run: |
+          set +e
+          checkov -d terraform --framework terraform --compact --quiet
+          code=$?
+          set -e
+          if [ "$code" -eq 0 ]; then echo "passed=true" >> "$GITHUB_OUTPUT"; else echo "passed=false" >> "$GITHUB_OUTPUT"; fi
+
+      - name: Open the fix pull request
+        if: steps.verify.outputs.passed == 'true'
+        run: |
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          BRANCH="autofix/pr-${PR_NUMBER}-run-${{ github.run_id }}"
+          git checkout -b "$BRANCH"
+          git add terraform
+          git commit -m "fix(security): automated remediation of Checkov findings"
+          git push origin "$BRANCH"
+          gh pr create \
+            --base "$HEAD_REF" --head "$BRANCH" \
+            --title "Automated security fix for PR #${PR_NUMBER}" \
+            --body-file reports/summary.md
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: checkov-reports
+          path: reports/
+
+      - name: Gate - fail while the code is insecure
+        if: steps.scan.outputs.failed == 'true'
+        run: |
+          echo "::error::Checkov found security misconfigurations. If an autofix PR was opened, review and merge it into your branch; this check then passes."
+          exit 1

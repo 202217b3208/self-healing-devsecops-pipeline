@@ -1,0 +1,65 @@
+name: Deploy to GCP
+
+# Runs only on main. Authenticates to GCP with Workload Identity Federation
+# (short-lived OIDC token, no service account key).
+on:
+  push:
+    branches: [main]
+    paths: ["terraform/**"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: terraform-deploy
+  cancel-in-progress: false
+
+jobs:
+  scan:
+    name: Checkov gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -r requirements.txt
+      - name: Checkov (must pass before any deployment)
+        run: checkov -d terraform --framework terraform --compact --quiet
+
+  deploy:
+    name: Terraform plan and apply
+    needs: scan
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    # Configure required reviewers on this environment for a manual approval gate.
+    environment: production
+    permissions:
+      contents: read
+      id-token: write   # lets the job request a GitHub OIDC token
+    env:
+      TF_VAR_project_id: ${{ vars.GCP_PROJECT_ID }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Authenticate to GCP (Workload Identity Federation)
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ vars.WIF_PROVIDER }}
+          service_account: ${{ vars.WIF_SERVICE_ACCOUNT }}
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_wrapper: false
+
+      - name: Terraform init
+        run: terraform -chdir=terraform init -input=false -backend-config="bucket=${{ vars.TF_STATE_BUCKET }}"
+
+      - name: Terraform plan
+        run: terraform -chdir=terraform plan -input=false -out=tfplan
+
+      - name: Terraform apply
+        run: terraform -chdir=terraform apply -input=false -auto-approve tfplan
